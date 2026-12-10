@@ -1,8 +1,12 @@
 // What an app tells this package about itself.
 //
-// Everything here is something the two ZVM front ends genuinely disagree about,
-// kept to four values so that the rest — the arithmetic, the encoding, the fee
-// policy — can be one copy.
+// Shared arithmetic, encoding and wallet behavior use these app settings.
+
+export interface WalletNetwork {
+  readonly chainName: string
+  readonly rpcUrl: string
+  readonly blockExplorerUrl?: string
+}
 
 export interface WebConfig {
   /**
@@ -14,12 +18,14 @@ export interface WebConfig {
    * and not a constant.
    */
   empty: string
-  /** Where this app lives, for a wallet's "view on explorer" link. */
+  /** Where this app lives, for its client-side explorer links. */
   appUrl: () => string
   /** The JSON-RPC this app reads through. */
   rpcUrl: () => string
-  /** A chain id's display name, for the wallet's add-chain prompt. */
+  /** A chain id's display name in the app. */
   chainName: (chainId: number) => string
+  /** Independently reviewed network metadata for wallet registration, keyed by chain ID. */
+  walletNetworks: Readonly<Partial<Record<number, WalletNetwork>>>
 }
 
 const state: WebConfig = {
@@ -27,6 +33,7 @@ const state: WebConfig = {
   appUrl: () => (typeof location === 'undefined' ? '' : location.origin + location.pathname),
   rpcUrl: () => '',
   chainName: chainId => `ZVM ${chainId}`,
+  walletNetworks: {},
 }
 
 export const config: Readonly<WebConfig> = state

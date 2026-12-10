@@ -117,29 +117,63 @@ export function walletClient(provider: any, chainId: number, account: Address) {
   return createWalletClient({account, chain: zvmChain(chainId), transport: custom(provider)})
 }
 
-/** Adds the ZVM to the wallet if it does not know it, then switches to it. */
-export async function ensureChain(provider: any, chainId: number): Promise<void> {
-  const hexId = `0x${chainId.toString(16)}` as Hex
+function isUnknownChain(error: unknown): boolean {
+  const failure = error as {code?: number; data?: {originalError?: {code?: number}}} | null
+  const code = failure?.code
+  return code === 4902 ||
+    ((code === undefined || code === -32603) && failure?.data?.originalError?.code === 4902)
+}
+
+function walletUrl(value: string): string {
+  let url: URL
   try {
-    await provider.request({method: 'wallet_switchEthereumChain', params: [{chainId: hexId}]})
-    return
-  } catch (err: any) {
-    // 4902: unknown chain. Some wallets nest the code.
-    const code = err?.code ?? err?.data?.originalError?.code
-    if (code !== 4902 && code !== -32603) throw err
+    url = new URL(value)
+  } catch {
+    throw new Error('Wallet network URLs must be absolute HTTPS URLs')
   }
-  await provider.request({
-    method: 'wallet_addEthereumChain',
-    params: [
-      {
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash) {
+    throw new Error('Wallet network URLs must use HTTPS without credentials or fragments')
+  }
+  return url.href
+}
+
+/** Selects a wallet network and registers it only from approved app metadata. */
+export async function ensureChain(provider: any, chainId: number): Promise<void> {
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Error('Invalid wallet chain ID')
+  const hexId = `0x${chainId.toString(16)}` as Hex
+  const approved = config.walletNetworks[chainId]
+  const network = approved && {...approved}
+  const switchChain = () => provider.request({method: 'wallet_switchEthereumChain', params: [{chainId: hexId}]})
+  const isSelected = async () => {
+    const id: unknown = await provider.request({method: 'eth_chainId'})
+    return typeof id === 'string' && /^0x[\da-f]+$/i.test(id) && Number(id) === chainId
+  }
+  let registered = false
+  try {
+    await switchChain()
+  } catch (err) {
+    if (!isUnknownChain(err)) throw err
+    if (!network) throw new Error('Add this network in your wallet using independently verified settings')
+    const chainName = network.chainName.trim()
+    if (!chainName) throw new Error('Wallet network metadata is missing a chain name')
+    await provider.request({
+      method: 'wallet_addEthereumChain',
+      params: [{
         chainId: hexId,
-        chainName: `${config.chainName(chainId)} (Zenon based rollup)`,
+        chainName,
         nativeCurrency: {name: 'Zenon', symbol: 'ZNN', decimals: 18},
-        rpcUrls: [config.rpcUrl()],
-        blockExplorerUrls: [config.appUrl()],
-      },
-    ],
-  })
+        rpcUrls: [walletUrl(network.rpcUrl)],
+        ...(network.blockExplorerUrl && {blockExplorerUrls: [walletUrl(network.blockExplorerUrl)]}),
+      }],
+    })
+    registered = true
+  }
+  if (await isSelected()) return
+  if (registered) {
+    await switchChain()
+    if (await isSelected()) return
+  }
+  throw new Error('The wallet did not switch to the requested network')
 }
 
 export async function connect(provider: any, chainId: number): Promise<Address> {

@@ -15,7 +15,7 @@ So this is the shared half, in the repo that already holds what every ZVM
 process has to agree on:
 
 ```
-config.ts      the four things an app tells this package about itself
+config.ts      the app's transport and wallet network settings
 address.ts     bech32 (BIP-173): a NoM z1 address ↔ the 20 bytes the EVM sees
 format.ts      units, amounts, times, sizes — every number a person reads
 evm.ts         the viem chain, the clients, wallet discovery, the fee policy
@@ -37,6 +37,34 @@ Unknown is also how an unpriced token reads. `usdOf` and `usdValue` return
 for a balance nobody can value.
 
 ## Using it
+
+### Wallet network registration
+
+`rpcUrl` configures the app's read transport and can follow its node picker.
+Provide separately reviewed wallet registration metadata in `walletNetworks`,
+keyed by chain ID. Set this configuration at startup with deployment settings
+that are independent of the selected node and its response metadata.
+
+```ts
+configure({
+  rpcUrl: selectedRpc,
+  walletNetworks: {
+    7340469: {
+      chainName: 'ZVM devnet',
+      rpcUrl: 'https://wallet-rpc.example/rpc',
+      blockExplorerUrl: 'https://explorer.example/',
+    },
+  },
+})
+```
+
+The example URLs are placeholders. App-driven registration requires a reviewed
+HTTPS RPC. A local HTTP development network can be added in the wallet's own
+settings. Wallets can still switch to networks they already know.
+
+The helper reads the wallet's active chain before reporting success. The
+wallet registration tests run with `npm --prefix web run test:wallet` and
+exercise the shipped modules with an in-memory provider.
 
 Each app carries zvm-core as a git submodule and resolves `@zvm/web` into it
 through a Vite alias and a tsconfig path, the same arrangement as the Go

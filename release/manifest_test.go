@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +46,11 @@ func runGit(t *testing.T, dir string, args ...string) string {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureForChain(t, "l2")
+}
+
+func newFixtureForChain(t *testing.T, chain string) *fixture {
+	t.Helper()
 	root := t.TempDir()
 	f := &fixture{files: filepath.Join(root, "files"), sources: filepath.Join(root, "sources"), keys: TrustedKeys{Schema: Schema}}
 	for _, name := range []string{".github", "zvm-core"} {
@@ -55,18 +61,23 @@ func newFixture(t *testing.T) *fixture {
 		runGit(t, dir, "init", "--initial-branch=main")
 	}
 	dir := filepath.Join(f.sources, "zvm-core")
+	lock := []byte("fixture-only-lock")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("Fixture-only repository.\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, dir, "add", "README.md")
+	if err := os.WriteFile(filepath.Join(dir, "lock.fixture"), lock, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "README.md", "lock.fixture")
 	runGit(t, dir, "commit", "-m", "Fixture source")
 	sha := runGit(t, dir, "rev-parse", "HEAD")
 	f.policy = Policy{Schema: Schema, MinSignatures: 2, Repositories: []string{"zvm-core", ".github"}, Toolchains: []string{"fixture-go"}, Images: []string{"fixture-engine"}, Compilers: []string{"fixture-solc"}, Contracts: []string{"fixture-contract"}}
-	rollupRaw, err := os.ReadFile("../chains/l2/rollup.json")
+	chainDir := filepath.Join("..", "chains", chain)
+	rollupRaw, err := os.ReadFile(filepath.Join(chainDir, "rollup.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	genesisRaw, err := os.ReadFile("../chains/l2/genesis.json")
+	genesisRaw, err := os.ReadFile(filepath.Join(chainDir, "genesis.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,11 +100,28 @@ func newFixture(t *testing.T) *fixture {
 	if evm == "" {
 		evm = "isthmus"
 	}
-	f.manifest = Manifest{Schema: Schema, Epoch: Epoch{ID: strings.Repeat("5", 64), L1ChainID: "70", L2ChainID: "7340470", L1GenesisHash: "0x" + strings.Repeat("1", 64), L2GenesisHash: cfg.L2GenesisHash, RollupSHA256: digest(rollupRaw), DeploymentsSHA256: digest(deploymentRaw), EVM: evm}, Repositories: []Repository{{Name: "zvm-core", Commit: sha}, {Name: ".github", Empty: true}}, Toolchains: []Artifact{{ID: "fixture-go", FileID: "tool-archive", Version: "fixture-v1", Platform: "darwin/arm64", SHA256: digest([]byte("fixture-only-archive"))}}, Compilers: []Artifact{{ID: "fixture-solc", FileID: "tool-archive", Version: "fixture-v1", Platform: "darwin/arm64", SHA256: digest([]byte("fixture-only-archive"))}}, Images: []Image{{ID: "fixture-engine", Platform: "linux/amd64", Reference: "registry.invalid/fixture/engine@sha256:" + digest([]byte("fixture-only-image"))}}, Contracts: []Contract{contract}}
+	f.manifest = Manifest{
+		Schema: Schema,
+		Epoch: Epoch{
+			ID:                strings.Repeat("5", 64),
+			L1ChainID:         strconv.FormatUint(cfg.L1ChainID, 10),
+			L2ChainID:         strconv.FormatUint(cfg.L2ChainID, 10),
+			L1GenesisHash:     "0x" + strings.Repeat("1", 64),
+			L2GenesisHash:     cfg.L2GenesisHash,
+			RollupSHA256:      digest(rollupRaw),
+			DeploymentsSHA256: digest(deploymentRaw),
+			EVM:               evm,
+		},
+		Repositories: []Repository{{Name: "zvm-core", Commit: sha}, {Name: ".github", Empty: true}},
+		Toolchains:   []Artifact{{ID: "fixture-go", FileID: "tool-archive", Version: "fixture-v1", Platform: "darwin/arm64", SHA256: digest([]byte("fixture-only-archive"))}},
+		Compilers:    []Artifact{{ID: "fixture-solc", FileID: "tool-archive", Version: "fixture-v1", Platform: "darwin/arm64", SHA256: digest([]byte("fixture-only-archive"))}},
+		Images:       []Image{{ID: "fixture-engine", Platform: "linux/amd64", Reference: "registry.invalid/fixture/engine@sha256:" + digest([]byte("fixture-only-image"))}},
+		Contracts:    []Contract{contract},
+	}
 	for _, item := range []struct {
 		id, kind string
 		raw      []byte
-	}{{"rollup", "rollup", rollupRaw}, {"l1-genesis", "l1-genesis", []byte(`{"fixtureOnly":true}`)}, {"l2-genesis", "l2-genesis", genesisRaw}, {"deployments", "deployments", deploymentRaw}, {"lock", "lock", []byte("fixture-only-lock")}, {"tool-archive", "artifact", []byte("fixture-only-archive")}, {"runtime", "runtime-code", []byte("0x60006000")}} {
+	}{{"rollup", "rollup", rollupRaw}, {"l1-genesis", "l1-genesis", []byte(`{"fixtureOnly":true}`)}, {"l2-genesis", "l2-genesis", genesisRaw}, {"deployments", "deployments", deploymentRaw}, {"lock", "lock", lock}, {"tool-archive", "artifact", []byte("fixture-only-archive")}, {"runtime", "runtime-code", []byte("0x60006000")}} {
 		pin := File{ID: item.id, Kind: item.kind, Repository: "zvm-core", Path: item.id + ".fixture", Bytes: int64(len(item.raw)), SHA256: digest(item.raw)}
 		f.manifest.Files = append(f.manifest.Files, pin)
 		f.policy.Files = append(f.policy.Files, FileRequirement{ID: pin.ID, Kind: pin.Kind, Repository: pin.Repository, Path: pin.Path})
@@ -147,17 +175,160 @@ func copyManifest(t *testing.T, m Manifest) Manifest {
 }
 
 func TestSignedOfflineReleaseBindsFilesSourcesAndEpochWithoutClaimingRuntime(t *testing.T) {
+	for _, chain := range []string{"l2", "l2-69", "l2-dp"} {
+		t.Run(chain, func(t *testing.T) {
+			f := newFixtureForChain(t, chain)
+			r, err := f.manifest.Verify(context.Background(), f.policy, f.signatures(t), f.keys, f.files, f.sources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.RuntimeObserved || r.VerifiedL1Genesis || r.TrustedSignatures != 2 || r.VerifiedFiles != 7 || r.VerifiedRepositories != 2 || r.ManifestSHA256 == "" || r.EpochSHA256 == "" {
+				t.Fatalf("wrong verification scope: %+v", r)
+			}
+			raw, err := json.Marshal(r)
+			if err != nil || bytes.Contains(raw, []byte(f.files)) || bytes.Contains(raw, []byte(f.sources)) {
+				t.Fatal("receipt contains a private input path")
+			}
+		})
+	}
+}
+
+func TestSignedReleaseRejectsIncompleteGenesisJSON(t *testing.T) {
 	f := newFixture(t)
-	r, err := f.manifest.Verify(context.Background(), f.policy, f.signatures(t), f.keys, f.files, f.sources)
+	index := slices.IndexFunc(f.manifest.Files, func(file File) bool { return file.Kind == "l2-genesis" })
+	if index < 0 {
+		t.Fatal("missing L2 genesis fixture pin")
+	}
+	pin := &f.manifest.Files[index]
+	raw := []byte("{")
+	if err := os.WriteFile(filepath.Join(f.files, pin.Repository, pin.Path), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pin.Bytes, pin.SHA256 = int64(len(raw)), digest(raw)
+	receipt, err := f.manifest.Verify(context.Background(), f.policy, f.signatures(t), f.keys, f.files, f.sources)
+	if err == nil || err.Error() != "L2 genesis JSON is ambiguous or exceeds its structure bounds" || receipt != (Receipt{}) {
+		t.Fatalf("incomplete genesis did not stop at JSON validation: %v", err)
+	}
+}
+
+func TestSignedReleaseBindsLockToDeclaredSource(t *testing.T) {
+	f := newFixture(t)
+	index := slices.IndexFunc(f.manifest.Files, func(file File) bool { return file.Kind == "lock" })
+	if index < 0 {
+		t.Fatal("missing lock fixture pin")
+	}
+	pin := &f.manifest.Files[index]
+	dir := filepath.Join(f.sources, pin.Repository)
+	updated := []byte("fixture-next-lock")
+	if err := os.WriteFile(filepath.Join(dir, pin.Path), updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "Update dependency lock")
+	f.manifest.Repositories[0].Commit = runGit(t, dir, "rev-parse", "HEAD")
+
+	verify := func() (Receipt, error) {
+		return f.manifest.Verify(context.Background(), f.policy, f.signatures(t), f.keys, f.files, f.sources)
+	}
+	receipt, err := verify()
+	if err == nil || !strings.Contains(err.Error(), "source lock lock differs from its pinned bytes") || receipt != (Receipt{}) {
+		t.Fatalf("old release lock was not refused: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(f.files, pin.Repository, pin.Path), updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pin.Bytes, pin.SHA256 = int64(len(updated)), digest(updated)
+	if _, err := verify(); err != nil {
+		t.Fatalf("matching source and release locks were refused: %v", err)
+	}
+
+	runGit(t, dir, "rm", pin.Path)
+	runGit(t, dir, "commit", "-m", "Remove dependency lock")
+	f.manifest.Repositories[0].Commit = runGit(t, dir, "rev-parse", "HEAD")
+	receipt, err = verify()
+	if err == nil || !strings.Contains(err.Error(), "missing 1 tracked release lock files") || receipt != (Receipt{}) {
+		t.Fatalf("release lock absent from source was not refused: %v", err)
+	}
+}
+
+func TestSourceLockLargerThanGitMetadataLimit(t *testing.T) {
+	f := newFixture(t)
+	index := slices.IndexFunc(f.manifest.Files, func(file File) bool { return file.Kind == "lock" })
+	if index < 0 {
+		t.Fatal("missing lock fixture pin")
+	}
+	pin := &f.manifest.Files[index]
+	dir := filepath.Join(f.sources, pin.Repository)
+	data := bytes.Repeat([]byte{'x'}, (2<<20)+1)
+	if err := os.WriteFile(filepath.Join(dir, pin.Path), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "commit", "-am", "Commit a large dependency lock")
+	f.manifest.Repositories[0].Commit = runGit(t, dir, "rev-parse", "HEAD")
+	pin.Bytes, pin.SHA256 = int64(len(data)), digest(data)
+	if _, err := f.manifest.VerifySources(context.Background(), f.sources); err != nil {
+		t.Fatalf("a matching source lock above the Git metadata limit was refused: %v", err)
+	}
+}
+
+func TestSignedReleaseRollupFieldUniqueness(t *testing.T) {
+	f := newFixture(t)
+	index := slices.IndexFunc(f.manifest.Files, func(file File) bool { return file.Kind == "rollup" })
+	if index < 0 {
+		t.Fatal("missing rollup fixture pin")
+	}
+	pin := &f.manifest.Files[index]
+	path := filepath.Join(f.files, pin.Repository, pin.Path)
+	original, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.RuntimeObserved || r.TrustedSignatures != 2 || r.VerifiedFiles != 7 || r.VerifiedRepositories != 2 || r.ManifestSHA256 == "" || r.EpochSHA256 == "" {
-		t.Fatalf("wrong verification scope: %+v", r)
-	}
-	raw, err := json.Marshal(r)
-	if err != nil || bytes.Contains(raw, []byte(f.files)) || bytes.Contains(raw, []byte(f.sources)) {
-		t.Fatal("receipt contains a private input path")
+	const chain = `"l2ChainId":`
+	const fee = `"fromHeight":`
+	for _, tc := range []struct {
+		name, field, replacement string
+		accepted                 bool
+	}{
+		{"unique re-pinned bytes", chain, `"L2ChainId":`, true},
+		{"repeated root field", chain, `"l2ChainId":1,"l2ChainId":`, false},
+		{"escaped repeated root field", chain, `"\u006c2ChainId":1,"l2ChainId":`, false},
+		{"repeated custom fee field", fee, `"FromHeight":0,"fromHeight":`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if bytes.Count(original, []byte(tc.field)) != 1 {
+				t.Fatal("expected one fixture field before replacement")
+			}
+			raw := bytes.Replace(original, []byte(tc.field), []byte(tc.replacement), 1)
+			pin.Bytes, pin.SHA256 = int64(len(raw)), digest(raw)
+			f.manifest.Epoch.RollupSHA256 = pin.SHA256
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			signatures := f.signatures(t)
+			receipt, verifyErr := f.manifest.Verify(context.Background(), f.policy, signatures, f.keys, f.files, f.sources)
+			assertion, assertionErr := f.manifest.NewAssertion(f.policy, signatures, f.keys, raw)
+			if tc.accepted {
+				if verifyErr != nil || assertionErr != nil {
+					t.Fatalf("unique configuration was refused: verify %v, assertion %v", verifyErr, assertionErr)
+				}
+				if receipt.TrustedSignatures != 2 || receipt.VerifiedFiles != len(f.manifest.Files) ||
+					receipt.ManifestSHA256 == "" || receipt.ManifestSHA256 != assertion.ManifestSHA256 ||
+					receipt.EpochSHA256 == "" || receipt.EpochSHA256 != assertion.EpochSHA256 ||
+					receipt.RuntimeObserved || assertion.RuntimeObserved {
+					t.Fatal("offline receipt and assertion disagree")
+				}
+				return
+			}
+			// These errors are reached only after signature and digest checks.
+			const invalid = "pinned rollup configuration is invalid"
+			if verifyErr == nil || verifyErr.Error() != invalid || receipt != (Receipt{}) {
+				t.Fatalf("offline verification did not refuse the configuration: %v", verifyErr)
+			}
+			if assertionErr == nil || assertionErr.Error() != invalid || assertion.Schema != 0 ||
+				assertion.SigningMessage != "" {
+				t.Fatalf("service assertion did not refuse the configuration: %v", assertionErr)
+			}
+		})
 	}
 }
 
@@ -555,8 +726,8 @@ func TestEpochSemanticChecksRejectResignedInconsistentFiles(t *testing.T) {
 	}
 }
 
-func TestReleaseCLIEmitsTheSigningMessageAndVerifiesTheActualInputSet(t *testing.T) {
-	f := newFixture(t)
+func writeReleaseTestInputs(t *testing.T, f *fixture) string {
+	t.Helper()
 	inputs := t.TempDir()
 	for name, value := range map[string]any{"manifest": f.manifest, "policy": f.policy, "signatures": f.signatures(t), "keys": f.keys} {
 		raw, err := json.MarshalIndent(value, "", "  ")
@@ -567,36 +738,50 @@ func TestReleaseCLIEmitsTheSigningMessageAndVerifiesTheActualInputSet(t *testing
 			t.Fatal(err)
 		}
 	}
+	return inputs
+}
+
+func runReleaseTestCLI(t *testing.T, args ...string) []byte {
+	t.Helper()
 	tool := filepath.Join(runtime.GOROOT(), "bin", "go")
 	if runtime.GOOS == "windows" {
 		tool += ".exe"
 	}
-	run := func(args ...string) []byte {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, tool, append([]string{"run", "-mod=readonly", "../cmd/zvm"}, args...)...)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		raw, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("release CLI failed: %v: %s", err, stderr.Bytes())
-		}
-		return raw
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tool, append([]string{"run", "-mod=readonly", "../cmd/zvm"}, args...)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("release CLI failed: %v: %s", err, stderr.Bytes())
 	}
+	return raw
+}
+
+func TestReleaseCLIEmitsTheSigningMessageAndVerifiesTheActualInputSet(t *testing.T) {
+	f := newFixture(t)
+	verifier := os.Getenv("ZVM_TEST_NOM_GENESIS_VERIFIER")
+	if verifier != "" {
+		pinNoMGenesis(t, f, verifier, "../chains/nom/genesis.json")
+	}
+	inputs := writeReleaseTestInputs(t, f)
 	common := []string{"-manifest", filepath.Join(inputs, "manifest.json"), "-policy", filepath.Join(inputs, "policy.json")}
-	message := run(append([]string{"release-message"}, common...)...)
+	message := runReleaseTestCLI(t, append([]string{"release-message"}, common...)...)
 	want, err := f.manifest.SigningMessage()
 	if err != nil || !bytes.Equal(message, want) {
 		t.Fatal("CLI changed the signing message")
 	}
 	args := append([]string{"release-verify"}, common...)
 	args = append(args, "-signatures", filepath.Join(inputs, "signatures.json"), "-trusted-keys", filepath.Join(inputs, "keys.json"), "-files-root", f.files, "-sources-root", f.sources)
+	if verifier != "" {
+		args = append(args, "-l1-genesis-verifier", verifier)
+	}
 	var receipt Receipt
-	if err := json.Unmarshal(run(args...), &receipt); err != nil {
+	if err := json.Unmarshal(runReleaseTestCLI(t, args...), &receipt); err != nil {
 		t.Fatal(err)
 	}
-	if receipt.RuntimeObserved || receipt.TrustedSignatures != 2 || receipt.VerifiedFiles != 7 || receipt.VerifiedRepositories != 2 {
+	if receipt.RuntimeObserved || receipt.VerifiedL1Genesis != (verifier != "") || receipt.TrustedSignatures != 2 || receipt.VerifiedFiles != 7 || receipt.VerifiedRepositories != 2 {
 		t.Fatalf("CLI scope is wrong: %+v", receipt)
 	}
 }
@@ -617,7 +802,8 @@ func TestInitializedGitlinksAreVerifiedAndDirtyDependenciesAreRefused(t *testing
 		t.Fatal(err)
 	}
 	runGit(t, dependency, "init", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(dependency, "content"), []byte("fixture dependency\n"), 0600); err != nil {
+	content := []byte("fixture dependency\n")
+	if err := os.WriteFile(filepath.Join(dependency, "content"), content, 0600); err != nil {
 		t.Fatal(err)
 	}
 	runGit(t, dependency, "add", "content")
@@ -630,6 +816,10 @@ func TestInitializedGitlinksAreVerifiedAndDirtyDependenciesAreRefused(t *testing
 	f.manifest.Repositories[0].Commit = runGit(t, dir, "rev-parse", "HEAD")
 	f.manifest.Repositories[0].Gitlinks = []Gitlink{{Path: "dependency", Commit: commit}}
 	f.policy.Gitlinks = []string{"zvm-core:dependency"}
+	pin := File{ID: "child-lock", Kind: "lock", Repository: "zvm-core", Path: "dependency/content",
+		Bytes: int64(len(content)), SHA256: digest(content)}
+	f.manifest.Files = append(f.manifest.Files, pin)
+	f.policy.Files = append(f.policy.Files, FileRequirement{ID: pin.ID, Kind: pin.Kind, Repository: pin.Repository, Path: pin.Path})
 	var err error
 	f.manifest.PolicySHA256, err = f.policy.Fingerprint()
 	if err != nil {

@@ -17,13 +17,46 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check out the NoM reference source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: zenon-network/go-zenon
+          ref: e4513e2a8afafa5658da327eeb28a6bf8a6abce4
+          persist-credentials: false
+          path: .nom-reference
+
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            .nom-reference/go.sum
+
+      - name: Build the NoM genesis verifier
+        working-directory: .nom-reference
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          CGO_ENABLED: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = e4513e2a8afafa5658da327eeb28a6bf8a6abce4
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/zvm-nom-genesis" "$GITHUB_WORKSPACE/tools/nom-genesis/main.go"
+          sha256sum "$RUNNER_TEMP/zvm-nom-genesis"
 
       - run: go build ./...
       - run: go vet ./...
+      - name: Generate the chain-69 Devnet genesis fixture
+        run: |
+          timestamp=$(jq -er '.l2GenesisTimestamp' chains/l2-69/rollup.json)
+          go run -mod=readonly ./cmd/zvm l1-genesis \
+            -out "$RUNNER_TEMP/zvm-l1-devnet" -devnet .nom-reference/docker/devnet \
+            -chain-id 69 -dynamic-plasma=true -timestamp "$timestamp"
+          sha256sum "$RUNNER_TEMP/zvm-l1-devnet/genesis.json"
       - run: go test -json -count=1 -timeout=5m ./...
+        env:
+          ZVM_TEST_NOM_GENESIS_VERIFIER: ${{ runner.temp }}/zvm-nom-genesis
+          ZVM_TEST_NOM_DEVNET_GENESIS: ${{ runner.temp }}/zvm-l1-devnet/genesis.json
+          ZVM_TEST_DOCKER_IMAGE: "1"
 
   node-chunk-read-recovery:
     runs-on: ubuntu-latest

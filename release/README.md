@@ -40,10 +40,13 @@ same contract records. It records expected code and does not prove live code.
 
 The epoch includes an explicit nonzero 32-byte `id`, canonical decimal L1/L2 chain IDs, nonzero genesis block
 hashes, raw rollup/deployment file SHA-256 values, and `isthmus` or `karst` EVM
-rules. The verifier uses the normal strict rollup decoder, reconstructs the
-supported L2 genesis, and checks its execution rules and block hash. The L1
-genesis file's bytes are verified; deriving its declared momentum hash still
-requires an independently qualified NoM implementation and runtime observation.
+rules. The verifier uses the normal strict rollup decoder and checks the
+signed L2 genesis as bounded UTF-8 JSON with unique object members before
+passing it to the execution client decoder. It reconstructs the supported L2
+genesis and checks its execution rules and block hash. With an independently
+provisioned NoM verifier, it reconstructs the height-1 momentum from the signed
+L1 genesis and checks its chain ID and momentum hash against the epoch. The
+strict rollup decoder binds the rollup's L1 chain ID to that same epoch.
 The operator must rotate the epoch ID on every chain reset, including a reset
 that deliberately reuses identical genesis files and chain IDs. A running node
 must expose the independently accepted epoch identity before an application can
@@ -84,22 +87,47 @@ Duplicate keys/signatures cannot satisfy a quorum.
 zvm release-verify \
   -manifest manifest.json -policy policy.json \
   -signatures signatures.json -trusted-keys trusted-keys.json \
-  -files-root release-inputs -sources-root source-checkouts
+  -files-root release-inputs -sources-root source-checkouts \
+  -l1-genesis-verifier "$VERIFIER"
 ```
 
+Build the helper in the independently reviewed go-zenon checkout used by the
+release. `CORE_SOURCE`, `NOM_SOURCE` and `VERIFIER` are absolute paths chosen by
+the verifier operator. The helper builds against go-zenon's existing module
+lock and runs independently of the Core binary. The build requires a C
+compiler for go-zenon's secp256k1 dependency.
+
+```sh
+CGO_ENABLED=1 GOWORK=off go -C "$NOM_SOURCE" build -mod=readonly -trimpath \
+  -o "$VERIFIER" "$CORE_SOURCE/tools/nom-genesis/main.go"
+```
+
+The operator provisions and qualifies this executable independently of the
+manifest. Core sends the exact SHA-256-pinned L1 genesis bytes to its standard
+input, with a 16 MiB input limit and a 30-second execution deadline. The helper
+uses go-zenon's genesis validation and construction. Its output must be one
+JSON object containing `chainId` and `momentumHash`. An execution error or a
+disagreement prevents a receipt. With the option omitted, the default offline
+receipt includes `verifiedL1Genesis: false`. Release acceptance requires
+`verifiedL1Genesis: true` and separate evidence about the running candidate.
+
 Verification authenticates signatures before reading the input set or running
-Git. Git reads are bounded and do not fetch, initialize, reset or modify source
+Git or the NoM helper. Git reads are bounded and do not fetch, initialize, reset or modify source
 trees. Git must support `--no-lazy-fetch` and `--no-replace-objects`; an unsupported
 Git fails rather than falling back to network access or replacement objects.
 Hooks, fsmonitor, global configuration and credential prompts are disabled.
 Only builtins inspect repositories and recursive gitlinks; locally configured
 submodule commands are not invoked. Every repository must be clean at its
-declared HEAD, including initialized recursive dependencies. The source walk is
-bounded to 1,024 worktrees, depth eight, one minute total, ten seconds per Git
-read and 2 MiB per output stream.
+declared HEAD, including initialized recursive dependencies. Each dependency
+lock pin must match the bytes of its tracked file at the declared commit,
+including a lock inside an initialized gitlink. The verifier streams the
+committed Git blob and compares its byte count and SHA-256 to the signed pin.
+The source walk is bounded to 1,024 worktrees, depth eight and one minute
+total. Each Git read has a ten-second deadline. Metadata output streams have
+a 2 MiB limit, and each lock blob has its signed byte limit.
 Receipts contain digests/counts and `runtimeObserved: false`, without local paths.
 Image references, declared platform/version labels, running binary/image identity,
-L1 genesis calculation, independent node agreement and production behavior require
+independent node agreement and production behavior require
 separate qualification. A valid offline receipt cannot turn those gates green.
 
 The offline verifier and service assertion producer use the same rollup
@@ -108,8 +136,253 @@ when the file digest and signature quorum match. This includes members
 with equal values and names that match after JSON unescaping or case folding.
 
 Tests use synthetic tool/image labels, ephemeral signing keys and throwaway Git
-repositories. The shipped L2 configuration/genesis supply the actual supported
-construction fixture. No wallet, container or live chain is started.
+repositories. CI tests the shipped L2 configuration/genesis and the matching
+NoM genesis profiles offline. CI produces the chain-69 input with the same
+`zvm l1-genesis` command used by Devnet and a timestamp from the tracked rollup.
+No wallet, container or live chain is started.
+
+## Independent chain observations
+
+After offline verification, an observer can compare the signed release against
+two independently operated NoM endpoints and two independently operated L2
+execution endpoints at explicit post-genesis heights.
+
+```sh
+zvm release-observe-chain \
+  -manifest manifest.json -policy policy.json \
+  -signatures signatures.json -trusted-keys trusted-keys.json \
+  -l1-rpc "$L1_PRIMARY" -l1-witness-rpc "$L1_WITNESS" -l1-height "$L1_HEIGHT" \
+  -l2-rpc "$L2_PRIMARY" -l2-witness-rpc "$L2_WITNESS" -l2-height "$L2_HEIGHT"
+```
+
+Use separately selected HTTP or HTTPS authorities for each layer. The
+observer provisions their addresses and confirms their operational independence.
+The CLI authenticates the manifest before requesting chain IDs, genesis and
+common-height headers. It computes L2 block hashes from execution headers and
+checks every signed contract code hash on both L2 endpoints at the agreed
+block hash using [EIP-1898](https://eips.ethereum.org/EIPS/eip-1898) canonical
+block selection. It checks the common heights again before issuing the record.
+Any disagreement or unavailable observation prevents a record.
+
+The record contains the manifest and epoch digests, agreed heights and hashes,
+signature count and checked contract count. Its scope is chain and bytecode
+agreement at those observed heights. Live epoch identity, finality and image
+and process identity require their own evidence. Each HTTP response is limited
+to 8 MiB and ten seconds and the observation has a two-minute deadline.
+
+Supply `-node-epoch-url`, `-node-witness-epoch-url` and `-files-root`
+together to compare the loaded rollup configuration of two operators' ZVM
+nodes as part of the same observation. Use their full `/api/epoch` URLs and
+verify their operational identity and transport. The verifier checks the raw
+rollup file against its signed digest and parses it under the release rules.
+It hashes the resulting `rollup.Config` as encoded by Go's `encoding/json`
+`Marshal`. Both nodes must report the schema 1 digest and matching L1 and L2
+chain IDs and L2 genesis hash before and after the common-height checks.
+The receipt includes the loaded configuration digest and two observations
+while keeping endpoint URLs local. The response cap is 4 KiB per node read.
+Node reports describe the configuration loaded for derivation. Host and
+container identity, runtime configuration changes and finality remain
+subject to independent observation.
+
+## Candidate verification
+
+`release-verify-candidate` verifies one signed manifest with its source,
+file, genesis and saved build inputs, then observes its Docker services,
+completed jobs and chain state. The observer supplies the source and file
+roots, a trusted NoM genesis verifier, the local Docker project and OCI blobs,
+and independent endpoints for the chain and loaded configuration checks.
+
+```sh
+zvm release-verify-candidate \
+  -manifest manifest.json -policy policy.json \
+  -signatures signatures.json -trusted-keys trusted-keys.json \
+  -files-root release-inputs -sources-root release-sources \
+  -l1-genesis-verifier "$NOM_GENESIS_VERIFIER" \
+  -project "$COMPOSE_PROJECT" -docker-context "$DOCKER_CONTEXT" -oci-root "$OCI_ROOT" \
+  -l1-rpc "$L1_PRIMARY" -l1-witness-rpc "$L1_WITNESS" -l1-height "$L1_HEIGHT" \
+  -l2-rpc "$L2_PRIMARY" -l2-witness-rpc "$L2_WITNESS" -l2-height "$L2_HEIGHT" \
+  -node-epoch-url "$NODE_EPOCH" -node-witness-epoch-url "$NODE_WITNESS_EPOCH"
+```
+
+The observer verifies signatures once and uses the rollup configuration
+parsed during offline verification for the Node checks. It reads the signed
+process files before contacting chain witnesses and confirms the same file
+and mount identities, processes, job records and inventory when those reads
+finish. Confirmation uses metadata from the hashed files. A failed stage
+prevents the candidate record. The record carries matching manifest and
+epoch digests for the offline, Docker and chain observations.
+
+The observer verifies the identity and independence of the selected
+endpoints. Production finality, historical job writes, child process
+coverage and owner acceptance require their own evidence.
+
+## Docker image observations
+
+An observer can verify the image selected by a running Docker container
+against one signed release image. Provide the complete container ID from an
+independently selected Docker context and place the exact OCI JSON documents in
+`oci-root/blobs/sha256/<hex-digest>`.
+
+```sh
+zvm release-observe-image \
+  -manifest manifest.json -policy policy.json \
+  -signatures signatures.json -trusted-keys trusted-keys.json \
+  -image execution -container "$CONTAINER_ID" \
+  -docker-context "$DOCKER_CONTEXT" -oci-root "$OCI_ROOT"
+```
+
+The verifier authenticates the signed manifest before reading blobs. The
+reference may select an OCI or Docker v2 manifest, or an index with a unique
+direct image manifest descriptor for the signed platform. The verifier hashes
+the exact manifest and configuration bytes and checks descriptor sizes and
+platform metadata. It reads a small projection of `docker container inspect`.
+When Docker supplies a selected manifest descriptor, its digest must match the
+resolved platform manifest. The classic image store is checked by matching the
+container's image ID to the configuration digest. The command uses previously
+supplied local blobs and one inspection.
+
+The record contains release, epoch and image digests and the signed platform.
+It omits container IDs, Docker contexts, local paths and environment values.
+The observation covers one container's image configuration at inspection time.
+Registry layer content, mounted files, the running process and complete service
+coverage require separate evidence. Each OCI document is limited to 4 MiB and
+the Docker observation has a ten-second deadline.
+
+## Docker process and configuration observations
+
+`release-observe-process` extends the image observation on the Linux Docker
+host that owns the selected container. The observer must have permission to
+read its init process through local procfs. The kernel must provide pidfds,
+`openat2` and `statx` mount identities.
+
+```sh
+zvm release-observe-process \
+  -manifest manifest.json -policy policy.json \
+  -signatures signatures.json -trusted-keys trusted-keys.json \
+  -image execution -container "$CONTAINER_ID" \
+  -docker-context "$DOCKER_CONTEXT" -oci-root "$OCI_ROOT" \
+  -files-root release-inputs
+```
+
+Include a `runtime-process-policy` file of kind `config` in the independently
+reviewed file inventory and the signed manifest. In this example, both
+`execution-binary` and `execution-config` are signed file IDs.
+
+```json
+{
+  "schema": 1,
+  "services": [
+    {
+      "image": "execution",
+      "executable": "execution-binary",
+      "files": [
+        {"path": "/etc/execution/config.json", "file": "execution-config", "mounted": true}
+      ]
+    }
+  ]
+}
+```
+
+Each service names a signed image ID, an executable pin of kind `artifact`,
+and its list of configuration paths and file pins. A path with
+`mounted: true` must resolve on a separate mount from the process root.
+An empty list is explicit for a service with no additional file pins.
+
+The observer matches the Docker PID to a local process handle and container
+cgroup. It hashes the actual executable and signed paths in the process
+filesystem view, then rechecks the Docker snapshot and file and mount
+identities. The receipt contains the image evidence, executable and process
+policy digests, and file counts. The executable and file bytes are read once
+with a shared buffer. Kernel access errors, mismatches and identity changes
+prevent a receipt. [Linux process root](https://man7.org/linux/man-pages/man5/proc_pid_root.5.html)
+
+The record covers the Docker init executable and selected files at observation
+time. Loaded application state, child executables and all required services
+need their own evidence.
+
+## Compose services and completed jobs
+
+`release-observe-services` checks the signed process policy against the running
+containers and required completed jobs in the selected Compose project on the
+observer's Linux host.
+
+```sh
+zvm release-observe-services \
+  -manifest manifest.json -policy policy.json \
+  -signatures signatures.json -trusted-keys trusted-keys.json \
+  -project "$COMPOSE_PROJECT" -docker-context "$DOCKER_CONTEXT" \
+  -oci-root "$OCI_ROOT" -files-root release-inputs
+```
+
+Add `name` and `replicas` to the service entries in the signed process policy.
+`name` matches the Compose service label and must be unique. Multiple named
+services may reference the same signed image and select their own executable
+and file pins. An omitted name uses the image ID and an omitted replica count
+uses one. Review the complete required running inventory against the pinned
+deployment definition before signing. [Docker Compose service labels](https://docs.docker.com/reference/compose-file/services/#labels)
+
+The command checks the exact count for every role and refuses undeclared
+running roles in the selected project. It authenticates the release once,
+resolves each distinct OCI image once, and checks every container's image,
+init executable and signed file paths. It rechecks each Docker process
+snapshot and the project membership before returning the aggregate receipt.
+The receipt contains signed role names, digests and counts. Project names,
+container IDs and host configuration paths stay in the observer's environment.
+Each container's files are observed during its own checked interval.
+
+For a project with required one-shot jobs, add a `jobs` array alongside
+`services` in the signed process policy. A job name must be distinct from
+every running service name and match its Compose service label. The observer
+requires exactly one retained Compose service container per job. It checks
+successful exit, the signed image and the SHA-256 of Docker's configured
+executable and arguments. The digest input has a NUL byte after each element,
+including the last. For example, the digest for `["/bin/sh", "/genesis.sh"]`
+can be calculated with `printf '%s\0' /bin/sh /genesis.sh | sha256sum`.
+Keep secrets out of command arguments.
+
+```json
+{
+  "jobs": [
+    {
+      "name": "genesis",
+      "image": "core",
+      "commandSha256": "ba972779a0cfec14a9bdc02c346655cc9c4d58e7eb0c450a3e304519497fe36f"
+    }
+  ]
+}
+```
+
+The verifier rechecks every required job and the selected container inventory.
+It omits unrelated stopped roles and reports successful jobs separately from
+running counts. The receipt contains digests and exit codes. Container IDs,
+raw commands, start and finish times and environment values stay local.
+
+A job can also name the signed output files exposed to running services. Add
+`outputs` to its job entry. `path` is the output path in the job's writable
+local Docker volume. `servicePath` is the consumer's absolute path. It must be
+present as a mounted file with a signed digest in the named service policy.
+For example, Devnet's `genesis` job and `l1-pillar` share the NoM volume at
+different paths.
+
+```json
+{
+  "outputs": [
+    {"path": "/nom/genesis.json", "service": "l1-pillar", "servicePath": "/devnet/genesis.json"}
+  ]
+}
+```
+
+The verifier uses Docker's recorded volume and the local kernel file identity
+to check that each consumer replica sees the same file on a read-only mount.
+It hashes the process-visible bytes against the signed file and checks identity
+again before accepting the observation. The observer needs local access to
+the selected Docker volume and the consumer process. The receipt reports job
+output counts while keeping volume names, paths and identities local.
+[Docker volume mounts](https://docs.docker.com/engine/storage/volumes/)
+
+Job records cover the latest retained invocation and the current output files
+visible to their declared consumers. Historical writes, files read by the
+exited process and application-loaded state need independent evidence.
 
 ## Saved contract build material
 

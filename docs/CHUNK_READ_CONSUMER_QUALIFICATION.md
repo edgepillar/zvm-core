@@ -7,9 +7,10 @@ candidate through an explicit test-only module override.
 
 The combined workflow compiles the candidate once. The same binary runs the
 four existing full-client recovery groups and the chunk-read recovery test.
-The job validates the native JSON results for all five groups and all three
-required chunk-read subtests. Historical CI evidence remains attached to the
-source reviewed in [Core pull request 2](https://github.com/Zenoglyphs-VM/zvm-core/pull/2).
+The job validates all five groups, all three chunk-read subtests, and the
+empty MessagePasser compatibility subtest. Historical CI evidence remains
+attached to the source reviewed in
+[Core pull request 2](https://github.com/Zenoglyphs-VM/zvm-core/pull/2).
 
 The positive test uses the unchanged real op-geth defaults, authenticated
 catalyst API, file SQLite store, production CLI, original EOA order signatures
@@ -27,10 +28,13 @@ chunks, deferred data and receipt/state roots must match an independent
 sequential reference. Initial signatures are never replaced or resubmitted.
 The original source and backup must remain byte-identical.
 
-The consumer helper gets exactly one test-only observer call. Every original
-test and oracle body is preserved. The module overrides live outside tracked
-source; production `go.mod`, `go.sum`, `.gitmodules` and gitlink stay unchanged.
-Final source verification checks the exact declared delta and module sums.
+The consumer fixture adds a test-only observer and updates the empty
+MessagePasser case to match the combined Core. The real Engine's original
+payload supplies the expected block hash. The test verifies that the Core
+wrapper returns the bound empty root, the Engine accepts the payload, and
+the same block becomes canonical. The other recovery cases and their state
+oracles are retained. The module override lives outside tracked source.
+Final source verification checks the declared deltas and module sums.
 
 Acceptance of a real operator backup, independently signed NoM inputs,
 kernel termination, hardware power loss, additional platforms and a

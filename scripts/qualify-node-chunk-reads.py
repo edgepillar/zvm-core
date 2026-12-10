@@ -13,6 +13,7 @@ PACKAGE = 'github.com/Zenoglyphs-VM/zvm-node/orderbook'
 RECOVERY_TEST = 'TestCoreChunkReadFullClientRecovery'
 REQUIRED_TESTS = {
     'TestFullClientDefaultPersistenceRecovery',
+    'TestFullClientDefaultPersistenceRecovery/shipped-empty-message-passer-accepted',
     'TestFullClientSignedOrderRecovery',
     'TestFullClientSignedWriteBoundaryRecovery',
     'TestFullClientSignedRewindRecovery',
@@ -21,7 +22,8 @@ REQUIRED_TESTS = {
 }
 MAX_RESULT_BYTES = 8 << 20
 HELPER = 'orderbook/full_client_recovery_export_test.go'
-FIXTURES = ['core_chunk_read_export_test.go', 'core_chunk_read_recovery_test.go']
+WRAPPER = 'orderbook/full_client_recovery_test.go'
+FIXTURES = ['core_chunk_read_export_test.go', 'core_chunk_read_recovery_test.go', 'core_empty_root_consumer_test.go']
 BEFORE = b'\tstarted = true\n\tfmt.Println("owned_full_client_started " + fullClientDefaultsProfile)'
 AFTER = b'\tstarted = true\n\tstartCoreChunkReadObserver(t, f, directory)\n\tfmt.Println("owned_full_client_started " + fullClientDefaultsProfile)'
 REPLACE = b'replace github.com/Zenoglyphs-VM/zvm-core => ./zvm-core'
@@ -42,7 +44,32 @@ def git(root, *args):
 
 def changed_helper(raw):
     require(raw.count(BEFORE) == 1 and AFTER not in raw, 'Original helper insertion is not unique')
-    return raw.replace(BEFORE, AFTER, 1)
+    raw = raw.replace(BEFORE, AFTER, 1)
+    legacy = b'// AssertFullClientEmptyMessagePasserRefused freezes the real pinned-client\n'
+    following = b'\n}\n\n// OwnedFullClientCLIArgs'
+    require(raw.count(legacy) == 1 and raw.count(following) == 1, 'Compatibility helper boundaries changed')
+    start = raw.index(legacy)
+    end = raw.index(following, start)
+    helper = raw[start:end]
+    signature = b'func AssertFullClientEmptyMessagePasserRefused'
+    observation = b'\tenvelope, err := e.GetPayload(ctx, *built.PayloadID)'
+    require(helper.count(signature) == 1 and helper.count(observation) == 1, 'Compatibility helper changed')
+    setup = helper[helper.index(signature):helper.index(observation)]
+    setup = setup.replace(signature, b'func AssertCoreFullClientEmptyMessagePasserAccepted', 1)
+    return (raw[:start] + b'// AssertCoreFullClientEmptyMessagePasserAccepted exercises the combined Core and owned Engine.\n'
+            + setup + b'\tassertCoreFullClientEmptyMessagePasserAccepted(t, ctx, f, e, *built.PayloadID, hash, root)'
+            + raw[end:])
+
+
+def changed_wrapper(raw):
+    before = (b'// shipped empty genesis remains a required separate compatibility refusal.\n'
+              b'func TestFullClientDefaultPersistenceRecovery(t *testing.T) {\n'
+              b'\tt.Run("shipped-empty-message-passer-refusal", orderbook.AssertFullClientEmptyMessagePasserRefused)')
+    after = (b'// the separate empty MessagePasser case verifies accepted canonical execution.\n'
+             b'func TestFullClientDefaultPersistenceRecovery(t *testing.T) {\n'
+             b'\tt.Run("shipped-empty-message-passer-accepted", orderbook.AssertCoreFullClientEmptyMessagePasserAccepted)')
+    require(raw.count(before) == 1, 'Default recovery compatibility case changed')
+    return raw.replace(before, after, 1)
 
 
 def module_override(raw, root):
@@ -76,11 +103,14 @@ def prepare(core, node, output):
     require(gitlink == '160000 commit '+BASE+'\tzvm-core', 'Actual production Core gitlink differs')
     require(not git(node, 'status', '--porcelain', '--untracked-files=all'), 'Node fixture checkout was already dirty')
     require(not git(core, 'status', '--porcelain', '--untracked-files=all'), 'Core candidate checkout was already dirty')
-    source = node/HELPER
-    original = git(node, 'show', NODE+':'+HELPER)
-    require(source.read_bytes() == original, 'Original helper changed before insertion')
-    source.write_bytes(changed_helper(original))
-    pins = {HELPER: digest(source.read_bytes())}
+    original = {path: git(node, 'show', NODE+':'+path) for path in (HELPER, WRAPPER)}
+    require(all((node/path).read_bytes() == raw for path, raw in original.items()),
+            'Original consumer fixture changed before insertion')
+    candidate = {HELPER: changed_helper(original[HELPER]), WRAPPER: changed_wrapper(original[WRAPPER])}
+    pins = {}
+    for path, raw in candidate.items():
+        (node/path).write_bytes(raw)
+        pins[path] = digest(raw)
     for name in FIXTURES:
         target = node/'orderbook'/name
         require(not target.exists(), 'Consumer fixture already exists')
@@ -94,7 +124,8 @@ def prepare(core, node, output):
     with (output/'candidate.sum').open('xb') as handle:
         handle.write(original_sum)
     manifest = dict(schema=1, node=NODE, core=git(core,'rev-parse','HEAD').decode().strip(),
-                    core_tree=git(core,'rev-parse','HEAD^{tree}').decode().strip(), helper_original_sha256=digest(original),
+                    core_tree=git(core,'rev-parse','HEAD^{tree}').decode().strip(),
+                    original_source_pins={path: digest(raw) for path, raw in original.items()},
                     source_pins=pins, test_only_override=True, production_gitlink_modified=False,
                     full_C02_N04_acceptance=False)
     with (output/'manifest.json').open('x') as handle: json.dump(manifest, handle, sort_keys=True, indent=2); handle.write('\n')
@@ -109,11 +140,13 @@ def verify(core, node, output):
     require(git(core,'rev-parse','HEAD').decode().strip() == manifest['core'], 'Candidate source changed')
     require(git(core,'rev-parse','HEAD^{tree}').decode().strip() == manifest['core_tree'], 'Candidate tree changed')
     require(not git(core, 'status', '--porcelain', '--untracked-files=all'), 'Core candidate changed')
-    require(git(node,'diff','--name-only').decode().splitlines() == [HELPER], 'Undeclared tracked consumer modification')
+    require(git(node,'diff','--name-only').decode().splitlines() == sorted((HELPER, WRAPPER)),
+            'Undeclared tracked consumer modification')
     require(git(node,'ls-files','--others','--exclude-standard').decode().splitlines() == sorted('orderbook/'+name for name in FIXTURES), 'Undeclared new consumer files')
-    original = git(node, 'show', NODE+':'+HELPER)
-    require((node/HELPER).read_bytes() == changed_helper(original), 'Consumer helper delta differs')
-    require(digest(original) == manifest['helper_original_sha256'], 'Original helper proof differs')
+    for path, change in ((HELPER, changed_helper), (WRAPPER, changed_wrapper)):
+        original = git(node, 'show', NODE+':'+path)
+        require((node/path).read_bytes() == change(original), 'Consumer source delta differs')
+        require(digest(original) == manifest['original_source_pins'][path], 'Original consumer proof differs')
     for name in FIXTURES:
         require((node/'orderbook'/name).read_bytes() == (core/'scripts/core-consumer-fixtures'/name).read_bytes(), 'Copied consumer test differs')
     for name, value in manifest['source_pins'].items(): require(digest((node/name).read_bytes()) == value, 'Consumer source digest differs')

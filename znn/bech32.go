@@ -12,7 +12,11 @@ import (
 // must be *checked* on decode: zenoglyphs' first decoder stripped it, so a
 // mistyped recipient decoded silently to different bytes.
 
-const bech32Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+const (
+	bech32Charset   = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+	bech32MaxLength = 90
+	bech32Overhead  = 7 // The separator and checksum.
+)
 
 var bech32Gen = [5]uint32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3}
 
@@ -69,8 +73,25 @@ func convertBits(data []byte, from, to uint, pad bool) ([]byte, error) {
 	return out, nil
 }
 
-// EncodeBech32 encodes 8-bit data under a human-readable prefix.
+func isPrintableBech32(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 33 || s[i] > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+// EncodeBech32 encodes 8-bit data as a lowercase Bech32 string.
 func EncodeBech32(hrp string, data []byte) (string, error) {
+	available := bech32MaxLength - bech32Overhead - len(hrp)
+	if available < 0 || len(data) > available*5/8 {
+		return "", errors.New("bech32: string longer than 90 characters")
+	}
+	if hrp == "" || !isPrintableBech32(hrp) {
+		return "", errors.New("bech32: invalid prefix")
+	}
+	hrp = strings.ToLower(hrp)
 	five, err := convertBits(data, 8, 5, true)
 	if err != nil {
 		return "", err
@@ -94,30 +115,23 @@ func EncodeBech32(hrp string, data []byte) (string, error) {
 // DecodeBech32 decodes and verifies a bech32 string, returning the prefix and
 // the 8-bit payload.
 func DecodeBech32(s string) (string, []byte, error) {
-	if len(s) > 90 {
+	if len(s) > bech32MaxLength {
 		return "", nil, errors.New("bech32: string longer than 90 characters")
 	}
 	// Reject non-ASCII before case folding: a Unicode lookalike must not
 	// normalize into a valid address or checksum character.
-	for i := 0; i < len(s); i++ {
-		if s[i] < 33 || s[i] > 126 {
-			return "", nil, errors.New("bech32: invalid character")
-		}
+	if !isPrintableBech32(s) {
+		return "", nil, errors.New("bech32: invalid character")
 	}
 	if strings.ToLower(s) != s && strings.ToUpper(s) != s {
 		return "", nil, errors.New("bech32: mixed case")
 	}
 	s = strings.ToLower(s)
 	sep := strings.LastIndexByte(s, '1')
-	if sep < 1 || sep+7 > len(s) {
+	if sep < 1 || sep+bech32Overhead > len(s) {
 		return "", nil, errors.New("bech32: separator missing or checksum too short")
 	}
 	hrp := s[:sep]
-	for i := 0; i < len(hrp); i++ {
-		if hrp[i] < 33 || hrp[i] > 126 {
-			return "", nil, errors.New("bech32: invalid prefix character")
-		}
-	}
 	values := make([]byte, 0, len(s)-sep-1)
 	for i := sep + 1; i < len(s); i++ {
 		idx := strings.IndexByte(bech32Charset, s[i])

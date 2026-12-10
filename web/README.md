@@ -7,6 +7,9 @@ lowercase or uppercase; mixed case is rejected. Hex inputs must contain exactly
 `isNomUser` requires a complete prefixed hex address with the user type byte.
 Hex syntax validation does not verify an EIP-55 checksum.
 
+The generic Bech32 encoder accepts a nonempty printable ASCII prefix and
+produces lowercase output within the 90-character BIP-173 limit.
+
 Run `npm --prefix web test` from the repository root with Node.js 22.6 or newer.
 The tests use Node's built-in type stripping and need no installed dependencies.
 They share `vectors/address-vectors.json` with the Go client.

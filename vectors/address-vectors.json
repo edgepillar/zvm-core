@@ -1,5 +1,19 @@
 {
-  "description": "Synthetic shared Go and TypeScript address vectors; no keys or wallet material. Uniform Bech32 case only; hex encodings are lowercase.",
+  "description": "Shared Go and TypeScript vectors for synthetic addresses and canonical BIP-173 text.",
+  "validBech32Encoding": [
+    {"name": "uppercase-prefix", "prefix": "A", "dataHex": "", "encoded": "a12uel5l"},
+    {"name": "prefix-containing-separator", "prefix": "NoM1", "dataHex": "ff", "encoded": "nom11luyvupmv"},
+    {"name": "83-character-prefix", "prefix": "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio", "dataHex": "", "encoded": "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs"},
+    {"name": "90-character-encoding", "prefix": "z", "dataHex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "encoded": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqljsgav"}
+  ],
+  "invalidBech32Encoding": [
+    {"name": "empty-prefix", "prefix": "", "byteLength": 0},
+    {"name": "space-in-prefix", "prefix": "no m", "byteLength": 1},
+    {"name": "control-in-prefix", "prefix": "a\n", "byteLength": 0},
+    {"name": "non-ascii-prefix", "prefix": "\u212a", "byteLength": 1},
+    {"name": "84-character-prefix", "prefix": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "byteLength": 0},
+    {"name": "91-character-encoding", "prefix": "zt", "byteLength": 51}
+  ],
   "valid": [
     {
       "name": "zero",

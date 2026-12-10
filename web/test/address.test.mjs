@@ -1,9 +1,24 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
-import {decodeBech32, hexToNom, isNomAddress, isNomUser, nomToHex, toEvmAddress} from '../src/address.ts'
+import {decodeBech32, encodeBech32, hexToNom, isNomAddress, isNomUser, nomToHex, toEvmAddress} from '../src/address.ts'
 
 const vectors = JSON.parse(readFileSync(new URL('../../vectors/address-vectors.json', import.meta.url), 'utf8'))
+
+for (const v of vectors.validBech32Encoding) {
+  test(`canonical Bech32 output: ${v.name}`, () => {
+    const bytes = Uint8Array.from(Buffer.from(v.dataHex, 'hex'))
+    const encoded = encodeBech32(v.prefix, bytes)
+    assert.equal(encoded, v.encoded)
+    assert.deepEqual(decodeBech32(encoded), {hrp: v.prefix.toLowerCase(), bytes})
+  })
+}
+
+for (const v of vectors.invalidBech32Encoding) {
+  test(`refuse Bech32 output: ${v.name}`, () => {
+    assert.throws(() => encodeBech32(v.prefix, new Uint8Array(v.byteLength)))
+  })
+}
 
 for (const v of vectors.valid) {
   test(`shared encoding: ${v.name}`, () => {

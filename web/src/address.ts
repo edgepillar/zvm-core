@@ -4,6 +4,9 @@
 
 const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
 const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+const MAX_LENGTH = 90
+const OVERHEAD = 7 // The separator and checksum.
+const NON_PRINTABLE_ASCII = /[^\x21-\x7e]/
 
 function polymod(values: number[]): number {
   let chk = 1
@@ -46,14 +49,14 @@ function convertBits(data: number[], from: number, to: number, pad: boolean): nu
 }
 
 export function decodeBech32(s: string): {hrp: string; bytes: Uint8Array} {
-  if (s.length > 90) throw new Error('bech32: too long')
+  if (s.length > MAX_LENGTH) throw new Error('bech32: too long')
   // Check before case folding: Unicode characters such as the Kelvin sign
   // lowercase to ASCII and must not become valid address/checksum characters.
-  if (/[^\x21-\x7e]/.test(s)) throw new Error('bech32: invalid character')
+  if (NON_PRINTABLE_ASCII.test(s)) throw new Error('bech32: invalid character')
   if (s !== s.toLowerCase() && s !== s.toUpperCase()) throw new Error('bech32: mixed case')
   s = s.toLowerCase()
   const sep = s.lastIndexOf('1')
-  if (sep < 1 || sep + 7 > s.length) throw new Error('bech32: no separator')
+  if (sep < 1 || sep + OVERHEAD > s.length) throw new Error('bech32: no separator')
   const hrp = s.slice(0, sep)
   const values: number[] = []
   for (const c of s.slice(sep + 1)) {
@@ -66,6 +69,10 @@ export function decodeBech32(s: string): {hrp: string; bytes: Uint8Array} {
 }
 
 export function encodeBech32(hrp: string, bytes: Uint8Array): string {
+  const available = MAX_LENGTH - OVERHEAD - hrp.length
+  if (available < 0 || bytes.length > Math.floor(available * 5 / 8)) throw new Error('bech32: too long')
+  if (!hrp || NON_PRINTABLE_ASCII.test(hrp)) throw new Error('bech32: invalid prefix')
+  hrp = hrp.toLowerCase()
   const data = convertBits([...bytes], 8, 5, true)
   const checksum: number[] = []
   const mod = polymod([...hrpExpand(hrp), ...data, 0, 0, 0, 0, 0, 0]) ^ 1
